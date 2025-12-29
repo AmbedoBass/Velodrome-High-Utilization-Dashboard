@@ -1,9 +1,3 @@
-"""
-DeFi Efficiency Dashboard
-Monitors high-utilization, low-impermanent-loss liquidity pools
-on Velodrome (Optimism) and Aerodrome (Base)
-"""
-
 import streamlit as st
 import requests
 import pandas as pd
@@ -23,159 +17,196 @@ st.set_page_config(
     page_icon="📊"
 )
 
-# Custom Dark Theme CSS
 st.markdown("""
 <style>
     .stApp { background-color: #0e1117; }
     .main-header {
-        font-size: 2.5rem; font-weight: 700; text-align: center;
+        font-size: 2.2rem; font-weight: 700; text-align: center;
         background: linear-gradient(90deg, #00d4ff, #7c3aed);
         -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-        margin-bottom: 0.5rem;
+        margin-bottom: 1rem;
     }
     .metric-box {
         background-color: #1e293b; border: 1px solid #334155;
         border-radius: 10px; padding: 1rem; text-align: center;
     }
-    .trend-up { color: #10b981; }
-    .trend-down { color: #ef4444; }
-    /* Hide Streamlit Footer */
     footer {visibility: hidden;}
 </style>
 """, unsafe_allow_html=True)
 
 # =============================================================================
-# CONSTANTS & ENDPOINTS
+# CONSTANTS & ENDPOINTS (UPDATED TO STUDIO URLs)
 # =============================================================================
 
-ENDPOINTS = {
-    "Optimism (Velodrome)": "https://api.thegraph.com/subgraphs/name/velodrome-finance/velodrome-optimism",
-    "Base (Aerodrome)": "https://api.thegraph.com/subgraphs/name/aerodrome-finance/aerodrome-base"
+# Using Studio endpoints as the legacy Hosted Service is deprecated/unreliable
+SUBGRAPH_ENDPOINTS = {
+    "Velodrome (Optimism)": "https://api.studio.thegraph.com/query/64523/velodrome-v2/version/latest",
+    "Aerodrome (Base)": "https://api.studio.thegraph.com/query/50527/aerodrome/version/latest",
+    "Velodrome (Mode)": "https://api.studio.thegraph.com/query/64523/velodrome-mode/version/latest",
+    "Velodrome (Fraxtal)": "https://api.studio.thegraph.com/query/64523/velodrome-frax/version/latest",
+    "Velodrome (Scroll)": "https://api.studio.thegraph.com/query/64523/velodrome-scroll/version/latest",
 }
 
 GECKO_NETWORK_MAP = {
-    "Optimism (Velodrome)": "optimism",
-    "Base (Aerodrome)": "base"
+    "Velodrome (Optimism)": "optimism",
+    "Aerodrome (Base)": "base",
+    "Velodrome (Mode)": "mode",
+    "Velodrome (Fraxtal)": "fraxtal",
+    "Velodrome (Scroll)": "scroll",
 }
 
-STABLECOINS = ["USDC", "USDT", "DAI", "USDC.e", "DAI.e", "FRAX", "LUSD", "USDbC", "crvUSD"]
+GECKO_PROTOCOL_MAP = {
+    "Velodrome (Optimism)": "velodrome-finance",
+    "Aerodrome (Base)": "aerodrome-finance",
+    "Velodrome (Mode)": "velodrome-finance",
+    "Velodrome (Fraxtal)": "velodrome-finance",
+    "Velodrome (Scroll)": "velodrome-finance",
+}
 
-# GraphQL Query structure as requested
+STABLECOINS = ["USDC", "USDT", "DAI", "USDC.e", "DAI.e", "FRAX", "LUSD", "USDbC", "crvUSD", "sUSD", "FXS"]
+
 GRAPHQL_QUERY = """
-query GetTopPools($orderBy: String!, $orderDirection: String!, $first: Int!) {
-  pools(orderBy: $orderBy, orderDirection: $orderDirection, first: $first) {
+query GetTopPools($first: Int!) {
+  pools(orderBy: liquidity, orderDirection: desc, first: $first) {
     id
     token0 { symbol }
     token1 { symbol }
-    reserve0
-    reserve1
     liquidity
     token0Price
-    token1Price
   }
 }
 """
 
 # =============================================================================
-# DATA FETCHING FUNCTIONS (CACHED & PARALLEL)
+# DATA FETCHING FUNCTIONS
 # =============================================================================
 
 @st.cache_data(ttl=600)
-def fetch_subgraph_pools(network_key: str):
-    """Fetch top 50 pools by TVL from the Subgraph."""
-    url = ENDPOINTS[network_key]
-    
-    # We order by liquidity to approximate TVL, as raw TVL fields often vary in subgraph schemas
-    payload = {
-        "query": GRAPHQL_QUERY,
-        "variables": {
-            "orderBy": "liquidity",
-            "orderDirection": "desc",
-            "first": 50
-        }
-    }
+def fetch_pools_from_subgraph(network_key: str):
+    """Fetch top 50 pools from Subgraph."""
+    url = SUBGRAPH_ENDPOINTS[network_key]
     
     try:
+        payload = {
+            "query": GRAPHQL_QUERY,
+            "variables": {"first": 50}
+        }
         response = requests.post(url, json=payload, timeout=30)
         if response.status_code == 200:
             data = response.json()
             if "data" in data and "pools" in data["data"]:
                 return data["data"]["pools"]
     except Exception as e:
-        st.error(f"Subgraph Error: {e}")
+        st.warning(f"Subgraph failed ({network_key}): {str(e)[:50]}...")
+    return []
+
+@st.cache_data(ttl=600)
+def fetch_pools_from_gecko_fallback(network_key: str):
+    """
+    CRITICAL FALLBACK:
+    If Subgraph is down, fetch the list of pools directly from GeckoTerminal.
+    This ensures the app works even if The Graph is down.
+    """
+    gecko_net = GECKO_NETWORK_MAP[network_key]
+    gecko_proto = GECKO_PROTOCOL_MAP[network_key]
+    
+    try:
+        # GeckoTerminal endpoint for top pools by volume/TVL
+        url = f"https://api.geckoterminal.com/api/v2/networks/{gecko_net}/dexes/{gecko_proto}/pools"
+        params = {"page": 1} # Get first page (top pools)
+        
+        resp = requests.get(url, params=params, timeout=20)
+        if resp.status_code == 200:
+            data = resp.json()
+            items = data.get("data", [])
+            
+            pools = []
+            for item in items[:50]: # Limit to top 50
+                attrs = item.get("attributes", {})
+                name = attrs.get("name", "")
+                # Parse "TokenA/TokenB" string
+                tokens = name.split("/")
+                t0 = tokens[0].strip() if len(tokens) > 0 else "?"
+                t1 = tokens[1].strip() if len(tokens) > 1 else "?"
+                
+                pools.append({
+                    "id": attrs.get("address", ""),
+                    "token0": {"symbol": t0},
+                    "token1": {"symbol": t1},
+                    "liquidity": attrs.get("reserve_in_usd", 0), # Gecko calls reserve_in_usd roughly liquidity
+                    "token0Price": 1.0, # Dummy price for fallback calculation
+                    "is_fallback": True # Flag to know we came from here
+                })
+            return pools
+    except Exception:
+        pass
     return []
 
 @st.cache_data(ttl=600)
 def fetch_geckoterminal_data(network_key, pool_address):
-    """
-    Fetches Volume and OHLCV data from GeckoTerminal.
-    Returns a tuple: (volume_24h, ohlcv_list)
-    """
+    """Fetch Volume and OHLCV for a specific pool."""
     gecko_network = GECKO_NETWORK_MAP[network_key]
     base_url = f"https://api.geckoterminal.com/api/v2/networks/{gecko_network}/pools/{pool_address}"
     
     try:
-        # We fetch the main pool data which contains volume
-        headers = {"Accept": "application/json", "User-Agent": "DeFi-Dashboard/1.0"}
+        headers = {"Accept": "application/json"}
+        # We need volume and history
+        # To save requests, we can try to get history which often includes recent volume data in attributes
+        # Or fetch separately.
         
-        # 1. Fetch Pool Details (Volume)
-        pool_resp = requests.get(base_url, headers=headers, timeout=10)
-        volume_24h = 0
-        if pool_resp.status_code == 200:
-            attrs = pool_resp.json().get("data", {}).get("attributes", {})
-            # Handling different response structures from GeckoTerminal
-            vol_usd = attrs.get("volume_usd", {})
-            if isinstance(vol_usd, dict):
-                volume_24h = float(vol_usd.get("h24", 0))
-            else:
-                volume_24h = float(vol_usd or 0)
-
-        # 2. Fetch OHLCV (History)
-        history_resp = requests.get(f"{base_url}/ohlcv/day?aggregate=1&limit=30", headers=headers, timeout=10)
+        # 1. Get History
+        h_resp = requests.get(f"{base_url}/ohlcv/day?aggregate=1&limit=30", headers=headers, timeout=10)
         ohlcv_data = []
-        if history_resp.status_code == 200:
-            ohlcv_data = history_resp.json().get("data", {}).get("attributes", {}).get("ohlcv_list", [])
-            
-        return volume_24h, ohlcv_data
+        if h_resp.status_code == 200:
+            ohlcv_data = h_resp.json().get("data", {}).get("attributes", {}).get("ohlcv_list", [])
 
-    except Exception:
+        # 2. Get Pool Details (for 24h volume)
+        p_resp = requests.get(base_url, headers=headers, timeout=10)
+        vol_24h = 0
+        if p_resp.status_code == 200:
+            attrs = p_resp.json().get("data", {}).get("attributes", {})
+            v_data = attrs.get("volume_usd", {})
+            if isinstance(v_data, dict):
+                vol_24h = float(v_data.get("h24", 0))
+            else:
+                vol_24h = float(v_data or 0)
+        
+        return vol_24h, ohlcv_data
+    except:
         return 0, []
 
 def process_pools_parallel(network_key, raw_pools):
-    """
-    Processes pools by fetching external data in parallel using ThreadPoolExecutor.
-    This is significantly faster than a synchronous loop.
-    """
-    if not raw_pools:
-        return []
+    if not raw_pools: return []
 
-    processed_data = []
-    gecko_network = GECKO_NETWORK_MAP[network_key]
-
-    # Prepare enriched data
     enriched_list = []
+    
+    # Pre-calculation
     for pool in raw_pools:
-        # Calculate TVL: (liquidity * token0Price) * 2
         try:
-            liquidity = float(pool.get('liquidity', 0))
+            liq = float(pool.get('liquidity', 0))
             price0 = float(pool.get('token0Price', 0))
-            tvl = (liquidity * price0) * 2 if price0 > 0 else 0
+            
+            # If from Gecko fallback, 'liquidity' is actually already reserve_in_usd (TVL)
+            if pool.get("is_fallback"):
+                tvl = liq
+            else:
+                tvl = (liq * price0) * 2 if price0 > 0 else 0
+            
         except:
             tvl = 0
-
+            
         enriched_list.append({
             "address": pool['id'],
             "token0": pool['token0']['symbol'],
             "token1": pool['token1']['symbol'],
             "tvl": tvl,
-            "raw_volume": 0, # Placeholder
-            "ohlcv": []      # Placeholder
+            "raw_volume": 0,
+            "ohlcv": []
         })
 
-    # Use ThreadPoolExecutor for parallel fetching
-    with st.spinner("Fetching real-time market data (GeckoTerminal)..."):
+    # Parallel Fetch
+    with st.spinner(f"Fetching real-time data for {len(enriched_list)} pools..."):
         with ThreadPoolExecutor(max_workers=10) as executor:
-            # Create a future for each pool
             future_to_pool = {
                 executor.submit(fetch_geckoterminal_data, network_key, p['address']): p
                 for p in enriched_list
@@ -187,73 +218,47 @@ def process_pools_parallel(network_key, raw_pools):
                     vol, ohlcv = future.result()
                     pool_obj['raw_volume'] = vol
                     pool_obj['ohlcv'] = ohlcv
-                except Exception:
-                    pool_obj['raw_volume'] = 0
-                    pool_obj['ohlcv'] = []
+                except:
+                    pass
 
-    # Calculate Metrics
+    # Metrics Calculation
+    final_data = []
     for p in enriched_list:
-        # Utilization
-        util = 0
-        if p['tvl'] > 0:
-            util = (p['raw_volume'] / p['tvl']) * 100
+        util = (p['raw_volume'] / p['tvl']) * 100 if p['tvl'] > 0 else 0
         
         # Sustainability
         trend = "Stable"
-        sus_score = 0.0
+        sus_score = 0
         if p['ohlcv']:
             try:
-                # OHLCV list format: [timestamp, open, high, low, close, volume]
-                # Reverse to get chronological order (oldest -> newest) if needed, 
-                # but GeckoTerminal usually returns newest first.
-                # We need last 7 days vs prev 23 days.
                 volumes = [float(x[5]) for x in p['ohlcv'] if len(x) >= 6]
-                
-                if len(volumes) >= 10:
-                    recent_7 = volumes[:7]
-                    prev_23 = volumes[7:30]
-                    
-                    if recent_7 and prev_23:
-                        avg_7 = sum(recent_7) / len(recent_7)
-                        avg_prev = sum(prev_23) / len(prev_23)
-                        
-                        if avg_prev > 0:
-                            sus_score = ((avg_7 - avg_prev) / avg_prev) * 100
-                            if sus_score > 0: trend = "Growing"
-                            else: trend = "Shrinking"
-            except:
-                pass
+                if len(volumes) > 10:
+                    recent_7 = sum(volumes[:7])/7
+                    prev_23 = sum(volumes[7:30])/len(volumes[7:30]) if len(volumes[7:30]) > 0 else 0
+                    if prev_23 > 0:
+                        sus_score = ((recent_7 - prev_23) / prev_23) * 100
+                        trend = "Growing" if sus_score > 0 else "Shrinking"
+            except: pass
 
         # IL Risk
-        t0 = p['token0']
-        t1 = p['token1']
-        is_stable_0 = t0 in STABLECOINS
-        is_stable_1 = t1 in STABLECOINS
-        
-        if is_stable_0 and is_stable_1:
-            il_risk = "Low IL (Stable/Stable)"
-            il_color = "🟢"
-        elif is_stable_0 or is_stable_1:
-            il_risk = "Medium IL"
-            il_color = "🟡"
-        else:
-            il_risk = "Volatile Risk"
-            il_color = "🔴"
+        t0, t1 = p['token0'], p['token1']
+        is_stable = lambda s: s in STABLECOINS
+        il = "Low IL (Stable/Stable)" if is_stable(t0) and is_stable(t1) else ("Medium IL" if is_stable(t0) or is_stable(t1) else "Volatile Risk")
+        icon = "🟢" if "Low" in il else ("🟡" if "Medium" in il else "🔴")
 
-        processed_data.append({
-            "Pool Name": f"{t0}/{t1}",
-            "Address": p['address'],
+        final_data.append({
+            "Pool": f"{t0}/{t1}",
             "TVL": p['tvl'],
-            "Volume 24h": p['raw_volume'],
-            "Utilization": util,
-            "Sustainability Score": sus_score,
+            "Vol 24h": p['raw_volume'],
+            "Util %": util,
             "Trend": trend,
-            "IL Risk": il_risk,
-            "IL Icon": il_color,
-            "OHLCV": p['ohlcv']
+            "Score": sus_score,
+            "IL Risk": f"{icon} {il}",
+            "OHLCV": p['ohlcv'],
+            "Address": p['address']
         })
         
-    return processed_data
+    return final_data
 
 # =============================================================================
 # MAIN APP
@@ -262,109 +267,101 @@ def process_pools_parallel(network_key, raw_pools):
 def main():
     # --- SIDEBAR ---
     with st.sidebar:
-        st.header("⚙️ Settings")
-        network = st.selectbox("Network", ["Optimism (Velodrome)", "Base (Aerodrome)"])
+        st.header("⚙️ Configuration")
+        # Updated list to include all chains
+        network = st.selectbox("Select Network", [
+            "Velodrome (Optimism)", 
+            "Aerodrome (Base)",
+            "Velodrome (Mode)",
+            "Velodrome (Fraxtal)",
+            "Velodrome (Scroll)"
+        ])
         
-        min_tvl = st.slider("Min TVL ($)", 100_000, 10_000_000, 250_000, step=50_000)
-        min_util = st.slider("Min Utilization (%)", 0.0, 50.0, 0.0, step=0.5)
+        min_tvl = st.slider("Min TVL ($)", 10_000, 10_000_000, 100_000, step=10_000, format="$%d")
+        min_util = st.slider("Min Utilization (%)", 0.0, 100.0, 5.0, step=1.0)
         
-        st.markdown("---")
-        st.caption("Data cached for 10 min.")
+        st.caption("Note: Data cached for 10 min.")
 
     # --- HEADER ---
-    st.markdown('<h1 class="main-header">DeFi Efficiency Dashboard</h1>', unsafe_allow_html=True)
-    st.caption(f"Monitoring high-efficiency pools on {network}")
+    st.markdown('<h1 class="main-header">Velodrome/Aerodrome Analytics</h1>', unsafe_allow_html=True)
+    st.caption(f"Tracking high-yield pools on {network}")
 
     # --- DATA PIPELINE ---
-    # 1. Fetch On-Chain State
-    raw_pools = fetch_subgraph_pools(network)
     
+    # Step 1: Try Subgraph
+    raw_pools = fetch_pools_from_subgraph(network)
+    
+    # Step 2: Fallback to GeckoTerminal if Subgraph returns empty
     if not raw_pools:
-        st.warning("No pools retrieved from Subgraph.")
+        st.info("🔄 Subgraph unreachable. Switching to GeckoTerminal API for pool list...")
+        raw_pools = fetch_pools_from_gecko_fallback(network)
+
+    if not raw_pools:
+        st.error("❌ Unable to fetch data from any source.")
+        st.write("Possible causes: API rate limits or maintenance.")
         return
 
-    # 2. Filter First (by TVL) before expensive API calls
-    # We calculate a preliminary TVL just to filter the list efficiently
-    eligible_pools = []
-    for pool in raw_pools:
+    # Filter by TVL (pre-filter to save API calls)
+    filtered_pools = []
+    for p in raw_pools:
         try:
-            tvl_est = (float(pool['liquidity']) * float(pool['token0Price'])) * 2
-            if tvl_est >= min_tvl:
-                eligible_pools.append(pool)
-        except:
-            continue
+            # Approx TVL for filtering
+            liq = float(p.get('liquidity', 0))
+            price = float(p.get('token0Price', 0))
+            est_tvl = (liq * price) * 2 if not p.get("is_fallback") else liq
+            
+            if est_tvl >= min_tvl:
+                filtered_pools.append(p)
+        except: continue
 
-    # 3. Fetch Off-Chain Data & Process
-    final_data = process_pools_parallel(network, eligible_pools)
+    # Process Data (Parallel Fetch)
+    data = process_pools_parallel(network, filtered_pools)
     
-    if not final_data:
-        st.warning("No pools match criteria after fetching data.")
+    if not data:
+        st.warning("No pools match your criteria.")
         return
 
-    df = pd.DataFrame(final_data)
+    df = pd.DataFrame(data)
     
-    # Post-Filtering (User sliders)
-    df = df[df['Utilization'] >= min_util]
-    df = df.sort_values(by="Utilization", ascending=False).reset_index(drop=True)
+    # Post-Filter
+    df = df[df['Util %'] >= min_util].reset_index(drop=True)
 
     # --- METRICS ---
-    c1, c2, c3 = st.columns(3)
+    m1, m2, m3 = st.columns(3)
     total_tvl = df['TVL'].sum()
-    avg_util = df['Utilization'].mean()
-    growing_count = len(df[df['Trend'] == "Growing"])
+    avg_util = df['Util %'].mean()
+    growing = len(df[df['Trend'] == "Growing"])
 
-    c1.metric("Total TVL", f"${total_tvl/1_000_000:.1f}M")
-    c2.metric("Avg Utilization", f"{avg_util:.2f}%")
-    c3.metric("Growing Pools", f"{growing_count}/{len(df)}")
+    m1.metric("Total TVL", f"${total_tvl/1_000_000:.1f}M")
+    m2.metric("Avg Utilization", f"{avg_util:.1f}%")
+    m3.metric("Growing Pools", f"{growing}/{len(df)}")
 
-    # --- MAIN TABLE ---
-    st.markdown("### Pool Analysis")
+    # --- TABLE ---
+    st.markdown("### Pool Leaderboard")
     
-    # Format for display
-    display_df = df[["Pool Name", "TVL", "Volume 24h", "Utilization", "Trend", "IL Risk"]].copy()
-    display_df["TVL"] = display_df["TVL"].apply(lambda x: f"${x/1_000_000:.2f}M")
-    display_df["Volume 24h"] = display_df["Volume 24h"].apply(lambda x: f"${x/1_000_000:.2f}M" if x > 1_000_000 else f"${x/1_000:.0f}K")
-    display_df["Utilization"] = display_df["Utilization"].apply(lambda x: f"{x:.2f}%")
+    disp = df[["Pool", "TVL", "Vol 24h", "Util %", "Trend", "IL Risk"]].copy()
+    disp["TVL"] = (disp["TVL"] / 1_000_000).round(2).astype(str) + "M"
+    disp["Vol 24h"] = (disp["Vol 24h"] / 1_000_000).round(2).astype(str) + "M"
+    disp["Util %"] = disp["Util %"].round(2).astype(str) + "%"
     
-    st.dataframe(display_df, use_container_width=True, height=400)
+    st.dataframe(disp, use_container_width=True, height=400)
 
-    # --- DETAIL VIEW ---
-    st.markdown("### Volume Trends (30 Days)")
-    selected_pool = st.selectbox("Select Pool", options=df["Pool Name"].tolist())
-    
-    if selected_pool:
-        pool_data = df[df["Pool Name"] == selected_pool].iloc[0]
-        ohlcv = pool_data['OHLCV']
+    # --- CHARTS ---
+    st.markdown("### Volume History (Top Pool)")
+    if len(df) > 0:
+        top_pool = df.iloc[0]
+        ohlcv = top_pool['OHLCV']
         
         if ohlcv:
-            # Parse OHLCV
-            chart_rows = []
-            for candle in ohlcv:
-                # [timestamp, o, h, l, c, volume]
+            rows = []
+            for c in ohlcv:
                 try:
-                    dt = datetime.fromtimestamp(int(candle[0]))
-                    vol = float(candle[5])
-                    chart_rows.append({"Date": dt, "Volume": vol})
-                except:
-                    pass
+                    rows.append({"Date": datetime.fromtimestamp(int(c[0])), "Vol": float(c[5])})
+                except: pass
             
-            chart_df = pd.DataFrame(chart_rows).sort_values("Date")
-            
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=chart_df['Date'], y=chart_df['Volume'],
-                mode='lines+markers', fill='tozeroy', 
-                line_color='#7c3aed', name='Daily Volume'
-            ))
-            
-            fig.update_layout(
-                template="plotly_dark",
-                margin=dict(l=0, r=0, t=30, b=0),
-                height=300
-            )
+            chart_df = pd.DataFrame(rows).sort_values("Date")
+            fig = px.line(chart_df, x="Date", y="Vol", title=f"30d Volume: {top_pool['Pool']}", template="plotly_dark")
             st.plotly_chart(fig, use_container_width=True)
-        else:
-            st.info("No chart data available for this pool.")
 
 if __name__ == "__main__":
     main()
